@@ -1,0 +1,81 @@
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TERRAFORM_VERSION: 1.17.3
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Test the API
+        run: |
+          pip install -r api/requirements-dev.txt
+          pytest api
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+      - name: Validate Terraform
+        run: |
+          for dir in bootstrap infra; do
+            terraform -chdir=$dir init -backend=false -input=false
+            terraform -chdir=$dir validate
+          done
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # lets the job exchange a GitHub token for AWS credentials
+    concurrency:
+      group: deploy
+      cancel-in-progress: false
+    env:
+      TF_VAR_region: ${{ vars.AWS_REGION }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+          terraform_wrapper: false
+      - name: Apply infrastructure
+        working-directory: infra
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="region=${{ vars.AWS_REGION }}"
+          terraform apply -input=false -auto-approve
+          {
+            echo "SITE_URL=$(terraform output -raw site_url)"
+            echo "SITE_BUCKET=$(terraform output -raw site_bucket)"
+            echo "DISTRIBUTION_ID=$(terraform output -raw distribution_id)"
+          } >> "$GITHUB_ENV"
+      - name: Upload site
+        run: |
+          aws s3 sync site "s3://$SITE_BUCKET" --delete --cache-control "public, max-age=300"
+          id=$(aws cloudfront create-invalidation --distribution-id "$DISTRIBUTION_ID" \
+            --paths "/*" --query Invalidation.Id --output text)
+          aws cloudfront wait invalidation-completed --distribution-id "$DISTRIBUTION_ID" --id "$id"
+      - name: Check the live site
+        run: |
+          curl -fsS --retry 5 --retry-all-errors "$SITE_URL/" | grep -q "Abhilash Kyasa"
+          curl -fsS --retry 5 --retry-all-errors "$SITE_URL/api/visits" | grep -q '"visits"'
+          echo "Live at $SITE_URL" >> "$GITHUB_STEP_SUMMARY"
